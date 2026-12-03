@@ -99,6 +99,15 @@ const MOTIVO_RETIRO_EQUIPO = 'Retirar el equipo del lugar para su revisión';
 const SERVICIOS_CON_BIEN_SIASAF = ['CMP', 'IMP'];
 
 /**
+ * Unica excepcion al guard anti-duplicados de crear() (ver mas abajo): esta
+ * persona necesita poder registrar varios reportes identicos de SISTEMAS
+ * (PROGRESS, clave SIS) seguidos, cada uno con su propio folio. Por RFC, no
+ * por id local (el id local no es estable entre entornos, ver nota en
+ * dependenciaSafDeGestor).
+ */
+const RFC_EXCEPCION_DUPLICADO_SIS = 'CACX680312';
+
+/**
  * Roles que atienden tickets y por tanto ven solo lo que traen turnado.
  * "sistemas" es un rol de una sola persona (SISTEMAS/PROGRESS, ver
  * migracion 024_rol_sistemas.sql): atiende como cualquier tecnico, con la
@@ -1585,21 +1594,36 @@ export class TicketsService {
      * dos veces, una vez 60 seguidos). Si el mismo solicitante ya registro
      * EXACTAMENTE el mismo problema+contexto hace menos de 2 minutos, se
      * corta aqui en vez de dejar pasar el duplicado.
+     *
+     * Excepcion: para SISTEMAS (PROGRESS, clave SIS), SOLO cuando quien
+     * registra es RFC_EXCEPCION_DUPLICADO_SIS — necesita poder registrar
+     * varios reportes identicos seguidos (p. ej. la misma falla repetida en
+     * varios folios de un lote), cada uno con su propio folio, sin que el
+     * guard los trate como el mismo doble clic. Cualquier otra persona
+     * sigue topando con el guard normal aunque sea el mismo servicio.
      */
-    const duplicado = await this.tickets.findOne({
-      where: {
-        solicitante_id: solicitanteId,
-        problema_id: problema.id,
-        contexto,
-        f_captura: { [Op.gte]: new Date(Date.now() - 2 * 60_000) },
-      },
-      order: [['f_captura', 'DESC']],
-    });
-    if (duplicado) {
-      throw new ConflictException(
-        `Ya registraste este mismo reporte hace un momento (folio ${duplicado.folio_general}). ` +
-          'Si de verdad necesitas otro, espera un par de minutos e inténtalo de nuevo.',
-      );
+    const esExcepcionSis =
+      problema.servicio.clave === 'SIS' &&
+      !usuario.externo &&
+      (await this.usuarios.findByPk(usuario.id, { attributes: ['rfc'] }))?.rfc ===
+        RFC_EXCEPCION_DUPLICADO_SIS;
+
+    if (!esExcepcionSis) {
+      const duplicado = await this.tickets.findOne({
+        where: {
+          solicitante_id: solicitanteId,
+          problema_id: problema.id,
+          contexto,
+          f_captura: { [Op.gte]: new Date(Date.now() - 2 * 60_000) },
+        },
+        order: [['f_captura', 'DESC']],
+      });
+      if (duplicado) {
+        throw new ConflictException(
+          `Ya registraste este mismo reporte hace un momento (folio ${duplicado.folio_general}). ` +
+            'Si de verdad necesitas otro, espera un par de minutos e inténtalo de nuevo.',
+        );
+      }
     }
 
     const ticket = await this.db.transaction(async (tx) => {
